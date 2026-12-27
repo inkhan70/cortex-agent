@@ -1,428 +1,894 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/app_settings.dart';
-import '../models/evaluation_result.dart';
-import '../models/loop_step.dart';
-import 'llm_service.dart';
-import 'memory_service.dart';
+import '../models/offline_model.dart';
+import 'device_capability_service.dart';
+import 'offline_llm_service.dart';
 import 'terminal_command_service.dart';
 
-/// The Cortex Loop engine: runs the autonomous workflow
-/// (Init → Generate → Resolve → Lint → Test → Build → Evaluate →
-/// Correct/Refine → Review & Deploy) with live progress and self-evaluation.
-class CortexLoopEngine extends ChangeNotifier {
-  final LlmService _llm;
-  final TerminalCommandExecutor _terminal;
-  int threshold;
+class LlmUnavailableException implements Exception {
+  final String message;
+  LlmUnavailableException(this.message);
+  @override
+  String toString() => message;
+}
 
-  /// Optional local minimemory bridge. When null or when
-  /// [AppSettings.memoryEnabled] is false, the engine behaves exactly as
-  /// before. See [_augmentWithMemory].
-  final MemoryService? memory;
+/// Online (Gemini / GPT / Claude / OpenRouter / DeepSeek) and offline LLM
+/// access for the Cortex AI Agent.
+///
+/// Every cloud branch validates its API key before issuing a request and
+/// surfaces the raw HTTP status code plus the provider's error message so
+/// failures are debuggable instead of silent.
+class LlmService {
+  // Model IDs live here: providers retire them, so update in one place.
+  static const geminiModel = 'gemini-3.8-flash';
+  static const openAiModel = 'gpt-6-luna';
+  static const claudeModel = 'claude-sonnet-5-6';
+  static const deepSeekModel = 'deepseek-flash';
+  static const openRouterModel = 'qwen/qwen-2.5-coder-32b-instruct';
+  static const _maxOutputTokens = 8192;
+  static const _requestTimeout = Duration(seconds: 120);
 
-  List<LoopStep> _steps = [];
-  List<LoopStep> get steps => List.unmodifiable(_steps);
+  final http.Client _client;
+  final Future<bool> Function()? _networkProbe;
 
-  bool _isRunning = false;
-  bool get isRunning => _isRunning;
+  /// Optional probe for the device's RAM profile, wired by AppController.
+  /// When set, local models are refused before the native load if their RAM
+  /// floor exceeds what the device can safely spare, and the context window
+  /// is scaled to total RAM so the KV cache cannot starve the weights.
+  DeviceCapabilities? Function()? capabilityProbe;
 
-  EvaluationResult _evaluation = EvaluationResult.initial();
-  EvaluationResult get evaluation => _evaluation;
-
-  String _currentPhase = 'idle';
-  String get currentPhase => _currentPhase;
-
-  String? _lastError;
-  String? get lastError => _lastError;
-
-  /// Human-readable status of the last memory lookup, shown on the init
-  /// step detail (e.g. "memory: context attached"). Null when unused.
-  String? _memoryNote;
-
-  CortexResponse? _lastResponse;
-  CortexResponse? get lastResponse => _lastResponse;
-
-  int _correctionRounds = 0;
-  int get correctionRounds => _correctionRounds;
-
-  bool _workflowHasFailures = false;
-
-  AppSettings settings = const AppSettings();
-
-  CortexLoopEngine({
-    required LlmService llm,
-    TerminalCommandExecutor? terminal,
-    this.threshold = 80,
-    this.memory,
-  })  : _llm = llm,
-        _terminal = terminal ?? ProcessTerminalCommandExecutor() {
-    _resetSteps();
+  /// Largest context window worth allocating for [caps]. The KV cache grows
+  /// linearly with the window; on small phones an 8K window can add hundreds
+  /// of MB on top of the model weights and push the device into swapping.
+  static int _contextCapFor(DeviceCapabilities caps) {
+    if (!caps.hasReliableRam) return 32768; // unknown RAM: do not constrain
+    if (caps.totalRamMb < 4096) return 2048;
+    if (caps.totalRamMb < 6144) return 4096;
+    if (caps.totalRamMb < 8192) return 6144;
+    return 32768;
   }
 
-  void _resetSteps() {
-    _steps = kCortexLoopSteps
-        .map((s) => LoopStep(
-              id: s.id,
-              title: s.title,
-              description: s.description,
-              icon: s.icon,
-            ))
-        .toList();
-  }
+  LlmService({
+    http.Client? client,
+    Future<bool> Function()? networkProbe,
+  })  : _client = client ?? http.Client(),
+        _networkProbe = networkProbe;
 
-  void _setStep(String id, LoopStepStatus status,
-      {String? detail, Duration? duration}) {
-    final idx = _steps.indexWhere((s) => s.id == id);
-    if (idx == -1) return;
-    _steps[idx] = _steps[idx].copyWith(
-      status: status,
-      detail: detail,
-      duration: duration,
-    );
-    notifyListeners();
-  }
-
-  /// Run the full Cortex Loop for a given app idea.
-  Future<CortexResponse> run(String idea) async {
-    if (_isRunning) throw StateError('Cortex Loop is already running.');
-    _isRunning = true;
-    _lastError = null;
-    _correctionRounds = 0;
-    _workflowHasFailures = false;
-    _evaluation = EvaluationResult.initial(threshold: threshold);
-    _resetSteps();
-    notifyListeners();
+  Future<bool> hasNetwork() async {
+    final probe = _networkProbe;
+    if (probe != null) return probe();
 
     try {
-      // 0. Optional local memory enrichment (never blocks, never throws).
-      final prompt = await _augmentWithMemory(idea);
-
-      // 1. Init Phase
-      _currentPhase = 'init';
-      _setStep('init', LoopStepStatus.running);
-      await _delay(300);
-      _setStep('init', LoopStepStatus.passed,
-          detail: 'Idea parsed: "${_shorten(idea)}"'
-              '${_memoryNote != null ? ' | $_memoryNote' : ''}');
-
-      // 2. Generate Phase
-      _currentPhase = 'generate';
-      _setStep('generate', LoopStepStatus.running);
-      final sw = Stopwatch()..start();
-      CortexResponse response;
-      try {
-        response = await _llm.generate(idea: prompt, settings: settings);
-      } on LlmUnavailableException catch (e) {
-        _setStep('generate', LoopStepStatus.failed, detail: e.message);
-        _lastError = e.message;
-        _isRunning = false;
-        _currentPhase = 'error';
-        notifyListeners();
-        rethrow;
-      }
-      sw.stop();
-      _lastResponse = response;
-      _setStep('generate', LoopStepStatus.passed,
-          detail: '${response.code.length} chars of ${response.language} '
-              '(${response.source} engine)',
-          duration: sw.elapsed);
-
-      // 3. Resolve Dependencies
-      _currentPhase = 'resolve';
-      _setStep('resolve', LoopStepStatus.running);
-      final hasImports = response.code.contains('import ');
-      await _runCommandPhase(
-        'resolve',
-        response.commands,
-        fallbackDetail: hasImports
-            ? 'No dependency command supplied; imports were structurally checked'
-            : 'No dependency command supplied; no imports found',
-      );
-
-      // 4. Lint Step
-      _currentPhase = 'lint';
-      _setStep('lint', LoopStepStatus.running);
-      final lintIssues = _performLintCheck(response.code);
-      await _runCommandPhase(
-        'lint',
-        response.commands,
-        fallbackDetail: lintIssues == 0
-            ? 'No lint command supplied; 0 structural warnings found'
-            : 'No lint command supplied; $lintIssues structural warning(s)',
-      );
-
-      // 5. Test Step
-      _currentPhase = 'test';
-      _setStep('test', LoopStepStatus.running);
-      final hasBracketsBalanced = _checkBracketBalance(response.code);
-      await _runCommandPhase(
-        'test',
-        response.commands,
-        fallbackDetail: hasBracketsBalanced
-            ? 'No test command supplied; syntax & structural checks passed'
-            : 'Syntax error: unbalanced braces detected',
-        fallbackPassed: hasBracketsBalanced,
-      );
-
-      // 6. Build Step
-      _currentPhase = 'build';
-      _setStep('build', LoopStepStatus.running);
-      await _runCommandPhase(
-        'build',
-        response.commands,
-        fallbackDetail:
-            'No build command supplied; generated source is ready for review',
-      );
-
-      // 7. Evaluate (self-evaluation with active LLM correction loop)
-      _currentPhase = 'evaluate';
-      response = await _runEvaluationAndCorrection(idea, response);
-
-      // 8. Review & Deploy. No deployment provider is configured here, so
-      // never label a successful local build as a completed deployment.
-      _currentPhase = 'review';
-      await _delay(150);
-      if (_evaluation.passed && !_workflowHasFailures) {
-        _setStep('deploy', LoopStepStatus.skipped,
-            detail: 'Review ready — deployment was not run (no deployment provider configured).');
-      } else {
-        _setStep('deploy', LoopStepStatus.failed,
-            detail: _workflowHasFailures
-                ? 'Held for review — an automated verification command failed'
-                : 'Held for review — score ${_evaluation.score} < $threshold');
-      }
-
-      _currentPhase = 'done';
-      return response;
-    } finally {
-      _isRunning = false;
-      notifyListeners();
+      final result = await InternetAddress.lookup('google.com')
+          .timeout(const Duration(seconds: 4));
+      return result.isNotEmpty && result.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      return false;
     }
   }
 
-  /// Self-evaluation with real LLM correction loop if score < threshold
-  Future<CortexResponse> _runEvaluationAndCorrection(
-    String originalIdea,
-    CortexResponse initialResponse,
+  Future<CortexResponse> generate({
+    required String idea,
+    required AppSettings settings,
+  }) async {
+    final online = settings.mode == AgentMode.online ||
+        (settings.mode == AgentMode.auto && await hasNetwork());
+
+    if (online) {
+      try {
+        CortexResponse response =
+            await _tryMultiProviderGeneration(idea, settings);
+
+        if (_isCodingPrompt(idea) && response.code.trim().isEmpty) {
+          final webSnippets = await _searchOnlineCodeSnippets(idea);
+          if (webSnippets.isNotEmpty) {
+            try {
+              response = await _fixCodeWithWebSnippets(
+                idea: idea,
+                snippets: webSnippets,
+                settings: settings,
+              );
+            } on LlmUnavailableException catch (e) {
+              // Keep the first answer; the retry is only an improvement.
+              _log('Snippet-assisted retry failed: ${e.message}');
+            }
+          }
+        }
+
+        return response;
+      } on LlmUnavailableException catch (cloudError) {
+        // Auto mode is explicitly documented as cloud-first with offline
+        // fallback. A provider outage (such as Gemini's transient 503 shown
+        // in the original screenshot) must not strand the whole prompt.
+        if (settings.mode != AgentMode.auto ||
+            settings.provider == LlmProvider.local) {
+          rethrow;
+        }
+
+        if (settings.hasOfflineModel) {
+          try {
+            return await _callLocal(idea, settings);
+          } on LlmUnavailableException catch (e) {
+            _log('Selected local model unavailable after cloud failure: ${e.message}');
+          }
+        }
+
+        return CortexResponse(
+          plan: 'Cloud provider unavailable, so no AI answer was generated.\n\n'
+              'Reason: ${cloudError.message}\n\n'
+              'Check the API key and account balance for '
+              '${settings.provider.label} in Settings, and your internet '
+              'connection.',
+          code: '',
+          language: 'dart',
+          source: 'offline',
+        );
+      } catch (e) {
+        throw LlmUnavailableException(
+          'Agent pipeline encountered an error: ${e.toString().split('\n').first}',
+        );
+      }
+    }
+
+    // Offline path. Prefer a real on-device model when the user has selected
+    // one, and fall back to the built-in deterministic generator when the model
+    // is missing or the device cannot load it, so the agent keeps working.
+    //
+    // The Local provider is the exception: when it was chosen explicitly the
+    // failure is surfaced instead. The user asked for on-device inference, so
+    // silently swapping in the built-in template would look like the model ran
+    // and would hide the real problem (missing file, not enough RAM, a build
+    // without the native runtime).
+    if (settings.provider == LlmProvider.local) {
+      return await _callLocal(idea, settings);
+    }
+
+    // A cloud provider that merely happens to have a model attached (offline
+    // mode) still degrades gracefully rather than failing the whole prompt.
+    if (settings.hasOfflineModel) {
+      try {
+        return await _callLocal(idea, settings);
+      } on LlmUnavailableException catch (e) {
+        _log('Local model unavailable, using built-in offline generator: ${e.message}');
+      }
+    }
+
+    return _offlineGenerate(idea);
+  }
+
+  Future<CortexResponse> _tryMultiProviderGeneration(
+    String idea,
+    AppSettings settings,
   ) async {
-    var currentResponse = initialResponse;
-    var rounds = 0;
-    const maxRounds = 3;
+    try {
+      return await _dispatch(idea, settings);
+    } on TimeoutException {
+      throw LlmUnavailableException(
+        '${settings.provider.label} did not answer in time.',
+      );
+    } on SocketException catch (e) {
+      throw LlmUnavailableException('Network error: ${e.message}');
+    } on http.ClientException catch (e) {
+      throw LlmUnavailableException('Network error: ${e.message}');
+    }
+  }
 
-    while (rounds < maxRounds) {
-      rounds++;
-      _correctionRounds = rounds;
-      _setStep('evaluate', LoopStepStatus.running,
-          detail: 'Evaluating & refining round $rounds/$maxRounds');
+  Future<CortexResponse> _dispatch(String idea, AppSettings settings) async {
+    final provider = settings.provider;
 
-      final score = _scoreFromResponse(currentResponse).clamp(0, 100);
-      final passed = score >= threshold;
-      _evaluation = _buildEvaluation(score, passed, rounds, currentResponse);
-      notifyListeners();
+    switch (provider) {
+      case LlmProvider.gemini:
+        return await _callGemini(idea, settings);
+      case LlmProvider.claude:
+        return await _callClaude(idea, settings);
+      case LlmProvider.openai:
+        return await _callOpenAI(idea, settings);
+      case LlmProvider.deepseek:
+        return await _callDeepSeek(idea, settings);
+      case LlmProvider.openRouter:
+        return await _callOpenRouter(idea, settings);
+      case LlmProvider.local:
+        return await _callLocal(idea, settings);
+    }
+  }
 
-      if (passed) {
-        _setStep('evaluate', LoopStepStatus.passed,
-            detail: 'Score $score ≥ $threshold — passed on round $rounds');
-        return currentResponse;
+  /// Runs the selected on-device GGUF model.
+  ///
+  /// Needs no network and no API key, but requires a model to have been
+  /// downloaded or imported from the Model Library first. Every failure is
+  /// raised as [LlmUnavailableException] carrying the step the user must take,
+  /// so the UI never surfaces a bare stack trace.
+  Future<CortexResponse> _callLocal(String idea, AppSettings settings) async {
+    final engine = OfflineInference.engine;
+
+    if (!engine.isSupported) {
+      throw LlmUnavailableException(
+        'On-device inference is not available in this build. ${engine.backendInfo}',
+      );
+    }
+
+    final path = (settings.offlineModelPath ?? '').trim();
+    if (path.isEmpty) {
+      throw LlmUnavailableException(
+        'No offline model is selected. Open Settings, go to the Model Library, '
+        'download a model (Qwen2.5-Coder 1.5B suits most phones) and select it '
+        'to run without a network.',
+      );
+    }
+
+    final nCtx = _localContextWindow(settings);
+
+    try {
+      _assertModelFitsDeviceRam(settings);
+      if (engine.loadedModelPath != path) {
+        await engine.loadModel(
+          path,
+          nCtx: nCtx,
+          nThreads: _preferredThreadCount(),
+        );
       }
 
-      // Attempt actual AI correction if below threshold and rounds remain
-      if (rounds < maxRounds) {
-        _setStep('evaluate', LoopStepStatus.running,
-            detail: 'Score $score < $threshold — requesting LLM auto-correction…');
+      final buffer = StringBuffer();
+      await for (final piece in engine.streamChat(
+        systemPrompt: _systemPrompt,
+        userMessage: idea,
+        temperature: 0.7,
+        maxTokens: 1024,
+      )) {
+        buffer.write(piece);
+      }
 
-        final correctionPrompt = '''
-Your previous code output scored $score/$threshold.
-Issues to fix:
-${_evaluation.improvements.join('\n')}
+      final text = buffer.toString().trim();
+      if (text.isEmpty) {
+        throw LlmUnavailableException(
+          'The local model returned an empty response. Try a shorter prompt, or '
+          'pick a larger model from the Model Library.',
+        );
+      }
 
-Original Request:
-"$originalIdea"
+      final parsed = _parseCloudResponse(text);
+      return CortexResponse(
+        plan: parsed.plan.isEmpty ? text : parsed.plan,
+        code: parsed.code,
+        language: parsed.language,
+        source: 'local',
+        commands: parsed.commands,
+      );
+    } on OfflineInferenceException catch (e) {
+      throw LlmUnavailableException(e.message);
+    } finally {
+      // Free the resident weights between prompts when the user opted out of
+      // keeping the model loaded: on 2-4 GB devices a resident model is the
+      // difference between a responsive phone and a wedged one.
+      if (!settings.keepModelLoaded) {
+        try {
+          await engine.unload();
+        } catch (_) {
+          // Unloading must never mask the original generation result/error.
+        }
+      }
+    }
+  }
 
-Previous code:
-```${currentResponse.language}
-${_clip(currentResponse.code, 12000)}
-```
+  /// Throws before the native load when the selected model's RAM floor
+  /// exceeds what the device can safely spare. Loading anyway would push the
+  /// device into paging and appear as a full hang, which is far worse than a
+  /// clear message pointing at a smaller model.
+  void _assertModelFitsDeviceRam(AppSettings settings) {
+    final caps = capabilityProbe?.call();
+    if (caps == null || !caps.hasReliableRam) return;
+    final id = settings.offlineModelId;
+    if (id == null || id.isEmpty) return;
+    final model = OfflineModelRegistry.byId(id);
+    if (model == null) return; // imported GGUF: unknown floor, let it try.
+    if (model.minRamMb <= caps.ramBudgetMb) return;
 
-Please fix the code frame, resolve any missing features, and provide a revised full output.
+    throw LlmUnavailableException(
+      '${model.displayName} needs about ${model.minRamLabel} of free RAM, but this '
+      'device currently has ${(caps.ramBudgetMb / 1024).toStringAsFixed(1)} GB '
+      'usable. Pick a smaller model from the Model Library (Qwen2.5-Coder 1.5B '
+      'suits most phones), or close background apps and try again.',
+    );
+  }
+
+  /// The context window to allocate for the selected local model: the
+  /// user's setting, capped by total device RAM so the KV cache cannot eat
+  /// memory the weights themselves need.
+  int _localContextWindow(AppSettings settings) {
+    final caps = capabilityProbe?.call();
+    if (caps == null || !caps.hasReliableRam) return settings.offlineModelContext;
+    final cap = _contextCapFor(caps);
+    return settings.offlineModelContext < cap
+        ? settings.offlineModelContext
+        : cap;
+  }
+
+  /// Streams the local model's reply token by token.
+  ///
+  /// Exposed so the chat screen can render live output from the Local provider
+  /// without waiting for the whole completion.
+  Stream<String> streamLocal(AppSettings settings, String idea) async* {
+    final engine = OfflineInference.engine;
+    if (!engine.isSupported) {
+      throw LlmUnavailableException(
+        'On-device inference is not available in this build. ${engine.backendInfo}',
+      );
+    }
+
+    final path = (settings.offlineModelPath ?? '').trim();
+    if (path.isEmpty) {
+      throw LlmUnavailableException(
+        'No offline model is selected. Open the Model Library in Settings to add one.',
+      );
+    }
+
+    _assertModelFitsDeviceRam(settings);
+    if (engine.loadedModelPath != path) {
+      await engine.loadModel(
+        path,
+        nCtx: _localContextWindow(settings),
+        nThreads: _preferredThreadCount(),
+      );
+    }
+
+    try {
+      yield* engine.streamChat(
+        systemPrompt: _systemPrompt,
+        userMessage: idea,
+        temperature: 0.7,
+        maxTokens: 1024,
+      );
+    } finally {
+      if (!settings.keepModelLoaded) {
+        try {
+          await engine.unload();
+        } catch (_) {
+          // Unloading must never mask the original generation result/error.
+        }
+      }
+    }
+  }
+
+  /// Leaves headroom for the UI thread on smaller devices: never more than half
+  /// the reported cores, and never fewer than two.
+  int _preferredThreadCount() {
+    final cores = Platform.numberOfProcessors;
+    final half = cores ~/ 2;
+    if (half < 2) return 2;
+    return half > 8 ? 8 : half;
+  }
+
+  /// Guards every cloud call: a blank key produces an actionable message
+  /// instead of an opaque HTTP 401 from the provider.
+  String _requireKey(
+    String rawKey,
+    String providerLabel,
+    AppSettings settings,
+  ) {
+    final key = rawKey.trim();
+    if (key.isEmpty) {
+      throw LlmUnavailableException(
+        'Missing $providerLabel API key. Open Settings, select '
+        '${settings.provider.label} and paste your key to use online mode.',
+      );
+    }
+    return key;
+  }
+
+  Future<CortexResponse> _callGemini(String idea, AppSettings settings) async {
+    final key = _requireKey(
+      settings.apiKeyFor(LlmProvider.gemini),
+      LlmProvider.gemini.label,
+      settings,
+    );
+
+    final uri = Uri.parse(
+      'https://generativelanguage.googleapis.com/v1beta/models/'
+      '$geminiModel:generateContent',
+    );
+    final body = jsonEncode({
+      'contents': [
+        {
+          'parts': [
+            {'text': '$_systemPrompt\n\nUser request:$idea'}
+          ]
+        }
+      ],
+      'generationConfig': {'maxOutputTokens': _maxOutputTokens},
+    });
+
+    final resp = await _postWithTransientRetry(
+      uri,
+      // Header, not query string: URLs end up in logs and error messages.
+      headers: {'Content-Type': 'application/json', 'x-goog-api-key': key},
+      body: body,
+    );
+
+    if (resp.statusCode != 200) {
+      _logHttpFailure('Gemini', uri, resp);
+      throw LlmUnavailableException(
+        'Gemini API error ${resp.statusCode}: ${_safeJson(resp.body)}',
+      );
+    }
+
+    final json = _decodeObjectOrThrow('Gemini', resp.body);
+    final text = _extractTextFromCandidate(_asList(json['candidates']));
+    if (text.trim().isEmpty) {
+      throw LlmUnavailableException(
+        'Gemini returned an empty response. The model may be unavailable for '
+        'your API key, or the request was blocked.',
+      );
+    }
+    return _parseCloudResponse(text);
+  }
+
+  Future<CortexResponse> _callOpenRouter(
+      String idea, AppSettings settings) async {
+    final key = _requireKey(
+      settings.apiKeyFor(LlmProvider.openRouter),
+      LlmProvider.openRouter.label,
+      settings,
+    );
+    final uri = Uri.parse('https://openrouter.ai/api/v1/chat/completions');
+
+    final body = jsonEncode({
+      'model': openRouterModel,
+      'messages': [
+        {'role': 'system', 'content': _systemPrompt},
+        {'role': 'user', 'content': idea},
+      ],
+      'temperature': 0.7,
+      'max_tokens': _maxOutputTokens,
+    });
+
+    final resp = await _client.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $key',
+      },
+      body: body,
+    ).timeout(_requestTimeout);
+
+    if (resp.statusCode != 200) {
+      _logHttpFailure('OpenRouter', uri, resp);
+      throw LlmUnavailableException(
+        'OpenRouter error ${resp.statusCode}: ${_safeJson(resp.body)}',
+      );
+    }
+
+    final json = _decodeObjectOrThrow('OpenRouter', resp.body);
+    final text = _extractTextFromChoices(_asList(json['choices']));
+    if (text.trim().isEmpty) {
+      throw LlmUnavailableException(
+        'OpenRouter returned an empty completion for model $openRouterModel.',
+      );
+    }
+    return _parseCloudResponse(text);
+  }
+
+  Future<CortexResponse> _callOpenAI(String idea, AppSettings settings) async {
+    final key = _requireKey(
+      settings.apiKeyFor(LlmProvider.openai),
+      'OpenAI',
+      settings,
+    );
+    final uri = Uri.parse('https://api.openai.com/v1/chat/completions');
+
+    final body = jsonEncode({
+      'model': openAiModel,
+      'messages': [
+        {'role': 'system', 'content': _systemPrompt},
+        {'role': 'user', 'content': idea},
+      ],
+      // Reasoning models reject `max_tokens` and custom temperatures.
+      'max_completion_tokens': _maxOutputTokens,
+    });
+
+    final resp = await _client.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $key',
+      },
+      body: body,
+    ).timeout(_requestTimeout);
+
+    if (resp.statusCode != 200) {
+      _logHttpFailure('OpenAI', uri, resp);
+      throw LlmUnavailableException(
+        'OpenAI error ${resp.statusCode}: ${_safeJson(resp.body)}',
+      );
+    }
+
+    final json = _decodeObjectOrThrow('OpenAI', resp.body);
+    final text = _extractTextFromChoices(_asList(json['choices']));
+    if (text.trim().isEmpty) {
+      throw LlmUnavailableException('OpenAI returned an empty completion.');
+    }
+    return _parseCloudResponse(text);
+  }
+
+  Future<CortexResponse> _callClaude(String idea, AppSettings settings) async {
+    final key = _requireKey(
+      settings.apiKeyFor(LlmProvider.claude),
+      'Claude',
+      settings,
+    );
+    final uri = Uri.parse('https://api.anthropic.com/v1/messages');
+
+    final body = jsonEncode({
+      'model': claudeModel,
+      'max_tokens': _maxOutputTokens,
+      'system': _systemPrompt,
+      'messages': [
+        {'role': 'user', 'content': idea},
+      ],
+    });
+
+    final resp = await _client.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: body,
+    ).timeout(_requestTimeout);
+
+    if (resp.statusCode != 200) {
+      _logHttpFailure('Claude', uri, resp);
+      throw LlmUnavailableException(
+        'Claude error ${resp.statusCode}: ${_safeJson(resp.body)}',
+      );
+    }
+
+    final json = _decodeObjectOrThrow('Claude', resp.body);
+    final blocks = _asList(json['content']);
+    final text = blocks
+        .whereType<Map<dynamic, dynamic>>()
+        .where((b) => b['type'] == 'text')
+        .map((b) => b['text']?.toString() ?? '')
+        .where((s) => s.isNotEmpty)
+        .join('\n');
+
+    if (text.trim().isEmpty) {
+      throw LlmUnavailableException('Claude returned an empty message.');
+    }
+    return _parseCloudResponse(text);
+  }
+
+  Future<CortexResponse> _callDeepSeek(String idea, AppSettings settings) async {
+    final key = _requireKey(
+      settings.apiKeyFor(LlmProvider.deepseek),
+      LlmProvider.deepseek.label,
+      settings,
+    );
+    final uri = Uri.parse('https://api.deepseek.com/v1/chat/completions');
+
+    final body = jsonEncode({
+      'model': deepSeekModel,
+      'messages': [
+        {'role': 'system', 'content': _systemPrompt},
+        {'role': 'user', 'content': idea},
+      ],
+      'temperature': 0.7,
+      'max_tokens': _maxOutputTokens,
+    });
+
+    final resp = await _client.post(
+      uri,
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer $key',
+      },
+      body: body,
+    ).timeout(_requestTimeout);
+
+    if (resp.statusCode != 200) {
+      _logHttpFailure('DeepSeek', uri, resp);
+      throw LlmUnavailableException(
+        'DeepSeek error ${resp.statusCode}: ${_safeJson(resp.body)}',
+      );
+    }
+
+    final json = _decodeObjectOrThrow('DeepSeek', resp.body);
+    final text = _extractTextFromChoices(_asList(json['choices']));
+    if (text.trim().isEmpty) {
+      throw LlmUnavailableException('DeepSeek returned an empty completion.');
+    }
+    return _parseCloudResponse(text);
+  }
+
+  /// Retries transient upstream saturation and gateway failures. The backoff
+  /// is intentionally short enough for the chat UI, while avoiding an
+  /// immediate retry storm when a provider reports 429/5xx.
+  Future<http.Response> _postWithTransientRetry(
+    Uri uri, {
+    required Map<String, String> headers,
+    required String body,
+  }) async {
+    const retryable = {408, 429, 500, 502, 503, 504};
+    const maxAttempts = 3;
+
+    for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+      final response = await _client
+          .post(uri, headers: headers, body: body)
+          .timeout(_requestTimeout);
+      if (!retryable.contains(response.statusCode) || attempt == maxAttempts) {
+        return response;
+      }
+      await Future<void>.delayed(Duration(milliseconds: 350 * attempt));
+    }
+
+    // The loop always returns from the final attempt.
+    throw StateError('Transient request retry loop did not return.');
+  }
+
+  Future<String> _searchOnlineCodeSnippets(String query) async {
+    try {
+      final searchUri = Uri.parse(
+        'https://html.duckduckgo.com/html/?q=${Uri.encodeComponent('$query flutter dart example snippet')}',
+      );
+
+      final resp = await _client.get(
+        searchUri,
+        headers: {
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+      ).timeout(const Duration(seconds: 10));
+
+      if (resp.statusCode == 200) {
+        final exp =
+            RegExp(r'<a class="result__snippet[^>]*>(.*?)<\/a>', dotAll: true);
+        final matches = exp.allMatches(resp.body);
+        return matches
+            .map((m) =>
+                m.group(1)?.replaceAll(RegExp(r'<[^>]*>'), '').trim() ?? '')
+            .where((s) => s.isNotEmpty)
+            .take(3)
+            .join('\n\n');
+      }
+    } catch (e) {
+      _log('Web snippet search skipped: $e');
+    }
+    return '';
+  }
+
+  Future<CortexResponse> _fixCodeWithWebSnippets({
+    required String idea,
+    required String snippets,
+    required AppSettings settings,
+  }) async {
+    final patchPrompt = '''
+The initial generation did not yield a valid code block.
+Here are reference code snippets searched from the web:
+---
+$snippets
+---
+Using these reference snippets, build a complete, runnable code solution for the following request:
+"$idea"
+
+Format your response with a "## Plan" section and a "## Code" section inside ```dart ``` blocks.
 ''';
 
-        try {
-          final fixedResponse = await _llm.generate(
-            idea: correctionPrompt,
-            settings: settings,
-          );
-          if (fixedResponse.code.isNotEmpty) {
-            currentResponse = fixedResponse;
-            _lastResponse = fixedResponse;
-          }
-        } catch (_) {
-          // If network error happens during correction, break loop and present best attempt
-          break;
-        }
-      }
-    }
-
-    _setStep('evaluate', LoopStepStatus.failed,
-        detail: 'Score ${_evaluation.score} < $threshold after $maxRounds rounds');
-    return currentResponse;
+    return await _tryMultiProviderGeneration(patchPrompt, settings);
   }
 
-  /// Runs commands emitted in the response, or performs a non-deceptive
-  /// structural fallback when the model did not provide a command.
+  bool _isCodingPrompt(String prompt) {
+    final lower = prompt.toLowerCase();
+    return lower.contains('build') ||
+        lower.contains('create') ||
+        lower.contains('code') ||
+        lower.contains('flutter') ||
+        lower.contains('app') ||
+        lower.contains('function') ||
+        lower.contains('fix');
+  }
+
+  String get _systemPrompt =>
+      'You are Cortex, an autonomous dev agent. '
+      'If the user asks for code, apps, or features, provide a short plan under "## Plan" '
+      'and a complete code frame in fenced blocks (```dart ... ```). '
+      'When the request needs executable verification, add a "## Commands" section '
+      'with one direct command per line using exactly one of these phases: '
+      'resolve, lint, test, build. Example: "test: dart test". '
+      'Never use shell operators, pipes, redirects, command substitution, or '
+      'destructive commands. '
+      'If the request is a simple greeting or general talk, respond conversationally.';
+
+  /// Parses a cloud reply into plan + code.
   ///
-  /// A missing command is marked `skipped`, not `passed`, so the UI clearly
-  /// distinguishes "not requested" from a real terminal verification.
-  Future<void> _runCommandPhase(
-    String phase,
-    List<TerminalCommand> commands, {
-    required String fallbackDetail,
-    bool fallbackPassed = true,
-  }) async {
-    final phaseCommands =
-        commands.where((command) => command.phase == phase).toList();
+  /// Tolerant of CRLF line endings and of replies whose closing fence was cut
+  /// off by a token limit — both of which used to make the whole response fall
+  /// through to the "no code" path.
+  CortexResponse _parseCloudResponse(String text) {
+    final normalized =
+        text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
 
-    if (phaseCommands.isEmpty) {
-      if (phase == 'test' && !fallbackPassed) {
-        _workflowHasFailures = true;
-        _setStep('test', LoopStepStatus.failed, detail: fallbackDetail);
-      } else {
-        _setStep(phase, LoopStepStatus.skipped, detail: fallbackDetail);
-      }
-      return;
-    }
+    String code = '';
+    String language = 'dart';
+    String plan = normalized;
+    final commands = ProcessTerminalCommandExecutor.parse(normalized);
 
-    if (!_terminal.isSupported) {
-      final detail = _terminal.unavailableReason;
-      _workflowHasFailures = true;
-      _lastError = detail;
-      _setStep(phase, LoopStepStatus.failed, detail: detail);
-      return;
-    }
+    final closed = RegExp(r'```[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)```')
+        .firstMatch(normalized);
 
-    for (final command in phaseCommands) {
-      try {
-        final result = await _terminal.execute(
-          command,
-          timeout: Duration(minutes: phase == 'build' ? 15 : 5),
-        );
-        if (!result.succeeded) {
-          final detail = '${command.display} failed: ${result.output}';
-          _workflowHasFailures = true;
-          _lastError = detail;
-          _setStep(phase, LoopStepStatus.failed, detail: detail);
-          return;
-        }
-        _setStep(
-          phase,
-          LoopStepStatus.running,
-          detail: '${command.display} — ${result.output}',
-        );
-      } on TerminalCommandException catch (e) {
-        _workflowHasFailures = true;
-        _lastError = e.message;
-        _setStep(phase, LoopStepStatus.failed, detail: e.message);
-        return;
+    if (closed != null) {
+      language = _normalizeLanguage(closed.group(1));
+      code = (closed.group(2) ?? '').trim();
+      plan = normalized.replaceRange(closed.start, closed.end, '');
+    } else if (normalized.contains('```')) {
+      // Unterminated fence (truncated output): salvage what we have.
+      final open =
+          RegExp(r'```[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*\n?').firstMatch(normalized);
+      if (open != null) {
+        language = _normalizeLanguage(open.group(1));
+        code = normalized.substring(open.end).trim();
+        plan = normalized.substring(0, open.start);
       }
     }
 
-    _setStep(
-      phase,
-      LoopStepStatus.passed,
-      detail: '${phaseCommands.length} command(s) completed successfully',
+    plan = plan.replaceAll('## Plan', '').trim();
+    plan = plan
+        .replaceFirst(RegExp(r'##\s*Commands[\s\S]*$', caseSensitive: false), '')
+        .trim();
+
+    return CortexResponse(
+      plan: plan,
+      code: code,
+      language: language,
+      source: 'cloud',
+      commands: commands,
     );
   }
 
-  int _scoreFromResponse(CortexResponse r) {
-    var score = 40;
-    if (r.plan.isNotEmpty) score += 15;
-    if (r.code.isNotEmpty) score += 20;
-    if (r.code.contains('Widget') || r.code.contains('class ')) score += 10;
-    if (r.code.length > 250) score += 10;
-    if (r.source == 'cloud') score += 5;
-    return score.clamp(0, 100);
-  }
-
-  int _performLintCheck(String code) {
-    int warnings = 0;
-    if (!code.contains('const')) warnings++;
-    if (code.contains('print(')) warnings++;
-    return warnings;
-  }
-
-  bool _checkBracketBalance(String code) {
-    int openBraces = 0;
-    for (int i = 0; i < code.length; i++) {
-      if (code[i] == '{') openBraces++;
-      if (code[i] == '}') openBraces--;
-      if (openBraces < 0) return false;
+  /// Maps common fence aliases onto languages the highlighter understands,
+  /// defaulting to `dart` when the tag is missing or unrecognised.
+  String _normalizeLanguage(String? raw) {
+    final tag = (raw ?? '').trim().toLowerCase();
+    switch (tag) {
+      case 'js':
+      case 'node':
+        return 'javascript';
+      case 'ts':
+        return 'typescript';
+      case 'py':
+        return 'python';
+      case 'sh':
+      case 'shell':
+      case 'zsh':
+        return 'bash';
+      case 'yml':
+        return 'yaml';
+      case '':
+        return 'dart';
+      default:
+        return tag;
     }
-    return openBraces == 0;
   }
 
-  EvaluationResult _buildEvaluation(
-    int score,
-    bool passed,
-    int rounds,
-    CortexResponse response,
-  ) {
-    final strengths = <String>[
-      'Plan structured (${response.plan.length} characters)',
-      'Code scaffold generated in ${response.language}',
-      'Execution path: ${response.source}',
-    ];
-    final improvements = <String>[
-      if (score < 85) 'Expand component depth & state management',
-      if (score < 80) 'Add robust error handling & edge-case fallbacks',
-      if (response.code.length < 200) 'Provide a more complete, runnable implementation',
-    ];
-
-    return EvaluationResult(
-      score: score,
-      passed: passed,
-      threshold: threshold,
-      correctionRounds: rounds,
-      strengths: strengths,
-      improvements: improvements,
-      summary: passed
-          ? 'Cortex passed evaluation on round $rounds with a score of $score (threshold $threshold).'
-          : 'Cortex scored $score after $rounds round(s) (threshold $threshold). Review improvements.',
+  CortexResponse _offlineGenerate(String idea) {
+    return CortexResponse(
+      plan: 'Offline generation mode selected for: $idea',
+      code: '// Offline code fallback\nvoid main() { print("Hello Cortex"); }',
+      language: 'dart',
+      source: 'offline',
     );
   }
 
-  Future<void> _delay(int ms) => Future.delayed(Duration(milliseconds: ms));
-
-  /// Builds the memory-augmented prompt, or returns [idea] unchanged when
-  /// memory is disabled, unavailable, slow, or simply has nothing relevant.
-  ///
-  /// The original user question is always preserved verbatim; memory context
-  /// is only ever PREPENDED so the existing LlmService and every provider
-  /// stay untouched.
-  Future<String> _augmentWithMemory(String idea) async {
-    _memoryNote = null;
-    final svc = memory;
-    if (svc == null || !settings.memoryEnabled) return idea;
+  /// Decodes a response body into a JSON object, converting malformed payloads
+  /// into a clear [LlmUnavailableException] instead of a raw cast error.
+  Map<String, dynamic> _decodeObjectOrThrow(String provider, String body) {
     try {
-      final context = await svc.bundle(idea);
-      if (context == null || context.trim().isEmpty) {
-        _memoryNote = 'memory: no context';
-        return idea;
-      }
-      _memoryNote = 'memory: context attached';
-      return 'MEMORY CONTEXT:\n$context\n\nUSER REQUEST:\n$idea';
-    } catch (_) {
-      // MemoryService already swallows failures; this guard only ensures
-      // the loop can never be blocked by memory.
-      _memoryNote = 'memory: unavailable';
-      return idea;
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) return decoded;
+      throw const FormatException('root element is not a JSON object');
+    } catch (e) {
+      throw LlmUnavailableException(
+        '$provider returned a malformed response: ${_safeJson(body)}',
+      );
     }
   }
 
-  /// Bounds how much previous output is replayed to the model.
-  String _clip(String s, int max) => s.length <= max ? s : s.substring(0, max);
+  List<dynamic> _asList(Object? value) =>
+      value is List ? value : const <dynamic>[];
 
-  String _shorten(String s, [int max = 40]) =>
-      s.length <= max ? s : '${s.substring(0, max)}…';
+  /// Pulls the human-readable error out of a provider error payload, falling
+  /// back to a truncated raw body.
+  String _safeJson(String body) {
+    try {
+      final j = jsonDecode(body);
+      if (j is Map && j['error'] is Map) {
+        final msg = (j['error'] as Map)['message']?.toString();
+        if (msg != null && msg.isNotEmpty) return msg;
+      }
+      if (j is Map && j['message'] != null) {
+        return j['message'].toString();
+      }
+    } catch (_) {
+      // Not JSON — fall through to the raw body.
+    }
+    final flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return flat.length > 200 ? '${flat.substring(0, 200)}…' : flat;
+  }
+
+  String _extractTextFromCandidate(List<dynamic>? candidates) {
+    if (candidates == null || candidates.isEmpty) return '';
+    final first = candidates.first;
+    if (first is! Map) return '';
+    final content = first['content'];
+    if (content is! Map) return '';
+    final parts = content['parts'];
+    if (parts is! List || parts.isEmpty) return '';
+    // Thinking models can return several parts; keep every answer part.
+    return parts
+        .whereType<Map<dynamic, dynamic>>()
+        .where((p) => p['thought'] != true)
+        .map((p) => p['text']?.toString() ?? '')
+        .join();
+  }
+
+  String _extractTextFromChoices(List<dynamic>? choices) {
+    if (choices == null || choices.isEmpty) return '';
+    final first = choices.first;
+    if (first is! Map) return '';
+    final message = first['message'];
+    if (message is! Map) return '';
+    return message['content']?.toString() ?? '';
+  }
+
+  /// Emits the raw HTTP status and body so a failing provider call can be
+  /// diagnosed from the logs. Debug builds only — release stays silent.
+  void _logHttpFailure(String provider, Uri uri, http.Response resp) {
+    if (!kDebugMode) return;
+    debugPrint(
+      'LlmService[$provider] HTTP ${resp.statusCode} ${resp.request?.method ?? 'POST'} '
+      '${uri.path} → ${_safeJson(resp.body)}',
+    );
+  }
+
+  void _log(String message) {
+    if (kDebugMode) debugPrint('LlmService: $message');
+  }
+}
+
+class CortexResponse {
+  final String plan;
+  final String code;
+  final String language;
+  final String source;
+  final List<TerminalCommand> commands;
+
+  const CortexResponse({
+    required this.plan,
+    required this.code,
+    required this.language,
+    required this.source,
+    this.commands = const <TerminalCommand>[],
+  });
+}
+
+/// Deterministic local generator used when the agent runs without network or
+/// without an API key.
+///
+/// Kept as a single public entry point so the chat composer and the cloud path
+/// produce identical offline output and can be exercised from tests.
+class OfflineEngine {
+  static CortexResponse generate(String idea) {
+    return CortexResponse(
+      plan: 'Offline generation mode selected for: $idea',
+      code: '// Offline code fallback\n'
+          'void main() { print("Hello Cortex"); }',
+      language: 'dart',
+      source: 'offline',
+    );
+  }
 }
