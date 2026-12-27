@@ -1,0 +1,52 @@
+name: cortex_ai_agent
+description: "An autonomous developer AI agent built with Flutter."
+publish_to: 'none'
+
+version: 1.4.0+7
+
+environment:
+  sdk: ^3.5.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_highlight: ^0.7.0
+
+  # UI Icons & Styling
+  cupertino_icons: ^1.0.8
+  google_fonts: ^6.3.0
+
+  # Networking & HTTP
+  http: ^1.6.0
+
+  # Local Storage & Database
+  shared_preferences: ^2.5.3
+  flutter_secure_storage: ^9.2.2
+  path_provider: ^2.1.4
+
+  # Model file import for the offline model library (import a GGUF from device
+  # storage). Pinned to the 8.x line: file_picker 9+ needs Flutter 3.32 / AGP
+  # 8.5+, which this project's toolchain (AGP 8.1.0) lacks.
+  #
+  # On-device inference itself uses dart:ffi directly against the bundled
+  # libcortex_llama.so, so no third-party inference package (and its native
+  # build chain) is required.
+  file_picker: ^8.1.7
+
+  # State Management
+  provider: ^6.1.5+1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
+
+  # Inter is bundled so typography is identical online, offline and in tests;
+  # google_fonts would otherwise fetch it at runtime.
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/inter_variable.ttf

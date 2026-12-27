@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "minimemory": {
+      "command": "minimemory-mcp",
+      "args": ["--root", "/absolute/path/to/minimemory_data"]
+    }
+  }
+}

@@ -1,0 +1,27 @@
+name: Memory (library, MCP server and HTTP API)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['minimemory/**', 'memory_api/**', '.github/workflows/memory-api.yml']
+  pull_request:
+    paths: ['minimemory/**', 'memory_api/**', '.github/workflows/memory-api.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "./minimemory[dev]"
+      - run: python -m pytest minimemory/tests -q
+      - run: python -m pytest memory_api -q

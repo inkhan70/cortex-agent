@@ -1,0 +1,139 @@
+plugins {
+    id "com.android.application"
+    id "kotlin-android"
+    // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
+    id "dev.flutter.flutter-gradle-plugin"
+}
+
+// Load release signing config from key.properties (if present).
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+android {
+    namespace = "com.cortex.cortex_ai_agent"
+    // Pinned rather than inherited from Flutter: file_picker and
+    // flutter_plugin_android_lifecycle both compile against SDK 35, and mixing
+    // plugin AARs built for 35 into a 34 compile surfaces as an opaque Gradle
+    // daemon crash ("daemon disappeared unexpectedly"). Android SDKs are
+    // backward compatible, so 35 is the safe floor.
+    compileSdk = 35
+    // Pinned so the prebuilt llama.cpp / ggml libraries and the CMake bridge
+    // are built with the same NDK ABI. Keep in sync with the NDK used to
+    // compile android/app/src/main/jniLibs.
+    ndkVersion = "26.1.10909125"
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+
+    kotlinOptions {
+        jvmTarget = JavaVersion.VERSION_1_8
+    }
+
+    defaultConfig {
+        applicationId = "com.cortex.cortex_ai_agent"
+        // llama.cpp requires API 24+; 26 is the floor for the storage and
+        // process-memory APIs the offline model manager relies on.
+        minSdk = 26
+        targetSdk = flutter.targetSdkVersion
+        versionCode = flutter.versionCode
+        versionName = flutter.versionName
+
+        ndk {
+            // Only arm64-v8a ships native libraries, so build a single ABI.
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    // NOTE: no externalNativeBuild / CMake step is declared on purpose.
+    //
+    // cortex_llama (the dart:ffi bridge over llama.cpp) ships as a PREBUILT
+    // arm64-v8a .so in src/main/jniLibs, alongside the prebuilt libllama.so /
+    // libggml*.so it links against. Compiling it through Gradle would drag the
+    // NDK C++ toolchain into every APK build, which is the single largest
+    // memory spike in the pipeline and does not fit this environment's 2 GB
+    // cgroup. Because all four libraries are pinned to one ABI they are
+    // mutually compatible as long as they are rebuilt together, which
+    // native/build_bridge.sh does.
+
+    def hasReleaseSigning = keystorePropertiesFile.exists() &&
+        keystoreProperties["keyAlias"] &&
+        keystoreProperties["keyPassword"] &&
+        keystoreProperties["storeFile"] &&
+        keystoreProperties["storePassword"]
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                keyAlias = keystoreProperties["keyAlias"]
+                keyPassword = keystoreProperties["keyPassword"]
+                storeFile = file(keystoreProperties["storeFile"])
+                storePassword = keystoreProperties["storePassword"]
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            // Local unsigned builds remain possible without exposing a key.
+            // CI/production builds must provide signing secrets.
+            signingConfig = hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
+            // R8 is intentionally disabled for release:
+            //  * The app drives the native engine through dart:ffi, which
+            //    resolves symbols at runtime. Obfuscation could rename the
+            //    Java/FFI glue and break inference in ways that only show up on
+            //    a device. Flutter's own AOT snapshot, not R8, is what matters
+            //    for Dart performance.
+            //  * The R8 task also cannot complete within this build
+            //    environment's memory ceiling.
+            minifyEnabled = false
+            shrinkResources = false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // The prebuilt llama.cpp libraries are consumed over JNI via FFI,
+            // so their exported symbols must survive the release strip step.
+            keepDebugSymbols += ["**/libllama.so", "**/libggml*.so", "**/libcortex_llama.so"]
+        }
+    }
+}
+
+flutter {
+    source = "../.."
+}
+
+// The checked-in llama.cpp bridge was historically built with c++_shared.
+// Copy the matching NDK runtime into jniLibs during every Android build so an
+// existing prebuilt bridge cannot fail at runtime with a missing
+// libc++_shared.so. The native rebuild path now uses a static C++ runtime, but
+// this compatibility step keeps older bundled .so files runnable too.
+def cortexCxxShared = fileTree(android.ndkDirectory).matching {
+    include("toolchains/llvm/prebuilt/*/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so")
+}.files.find()
+
+tasks.register("cortexPrepareCxxRuntime", Copy) {
+    if (cortexCxxShared == null) {
+        throw new GradleException("Could not find libc++_shared.so in Android NDK ${android.ndkVersion}")
+    }
+    from(cortexCxxShared)
+    into(file("$projectDir/src/main/jniLibs/arm64-v8a"))
+}
+
+tasks.register("cortexBuildNativeBridge", Exec) {
+    description = "Rebuilds the Cortex llama.cpp FFI bridge so exported symbols match the Dart bindings."
+    group = "cortex"
+    workingDir(rootProject.projectDir.parentFile)
+    commandLine("bash", file("../../native/build_bridge.sh").absolutePath)
+    environment("ANDROID_NDK_HOME", android.ndkDirectory.absolutePath)
+}
+
+tasks.named("preBuild").configure {
+    dependsOn("cortexPrepareCxxRuntime")
+    dependsOn("cortexBuildNativeBridge")
+}
