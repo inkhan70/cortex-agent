@@ -102,7 +102,7 @@ class LlmService {
         }
 
         return response;
-      } on LlmUnavailableException {
+      } on LlmUnavailableException catch (cloudError) {
         // Auto mode is explicitly documented as cloud-first with offline
         // fallback. A provider outage (such as Gemini's transient 503 shown
         // in the original screenshot) must not strand the whole prompt.
@@ -120,10 +120,12 @@ class LlmService {
         }
 
         return CortexResponse(
-          plan: 'Cloud provider unavailable. Using the built-in offline '
-              'fallback for: $idea',
-          code: '// Offline code fallback\n'
-              'void main() { print("Hello Cortex"); }',
+          plan: 'Cloud provider unavailable, so no AI answer was generated.\n\n'
+              'Reason: ${cloudError.message}\n\n'
+              'Check the API key and account balance for '
+              '${settings.provider.label} in Settings, and your internet '
+              'connection.',
+          code: '',
           language: 'dart',
           source: 'offline',
         );
