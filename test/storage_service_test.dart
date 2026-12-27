@@ -5,14 +5,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:cortex_ai_agent/models/app_settings.dart';
 import 'package:cortex_ai_agent/services/storage_service.dart';
 
-import 'fakes/fake_secure_storage.dart';
-
 /// A [FlutterSecureStorage] double that records calls and can be made to fail.
 ///
 /// Real secure storage talks to platform channels (Keystore / Keychain) that do
 /// not respond under `flutter test`, so every test here drives this fake.
 class RecordingSecureStorage implements FlutterSecureStorage {
-  final writes = <String>{};
+  final writes = <String, String>{};
   final deletes = <String>[];
   bool failWrite = false;
 
@@ -80,11 +78,11 @@ void main() {
 
       final saved = await storage.saveSettings(const AppSettings(
         provider: LlmProvider.claude,
-        apiKey: 'ge…y}',
-        openAiApiKey: '***',
-        openRouterApiKey: '***',
-        deepSeekApiKey: '***',
-        claudeApiKey: 'cla…e}',
+        apiKey: 'gemini-key',
+        openAiApiKey: 'openai-key',
+        openRouterApiKey: 'router-key',
+        deepSeekApiKey: 'deepseek-key',
+        claudeApiKey: 'claude-key',
       ));
 
       expect(saved, isTrue);
