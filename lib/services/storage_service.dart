@@ -84,7 +84,7 @@ class StorageService {
     }
 
     final raw = jsonEncode(settings.toJson(includeSecrets: false));
-    final saved = await prefs.setString(_kSettings, raw) ?? false;
+    final saved = await prefs.setString(_kSettings, raw);
 
     var secretsOk = true;
     for (final entry in {
