@@ -186,7 +186,7 @@ class AboutScreen extends StatelessWidget {
                   const SizedBox(height: 12),
                   const _InfoRow(label: 'App name', value: kAppName),
                   const _InfoRow(label: 'Version', value: 'v$kAppVersion'),
-                  const _InfoRow(label: 'Package', value: 'com.cortex.cortex_ai_agent'),
+                  const _InfoRow(label: 'Package', value: 'com.clusterlab.cortex_ai_agent'),
                   const _InfoRow(label: 'Platform', value: 'Android (arm64)'),
                 ],
               ),

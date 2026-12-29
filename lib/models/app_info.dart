@@ -4,7 +4,7 @@
 /// never drift apart.
 library;
 
-const String kAppName = 'Cortex AI Agent';
+const String kAppName = 'cortex-ai-agent';
 
 /// Keep in sync with the `version:` field in pubspec.yaml.
 const String kAppVersion = '1.4.0';
@@ -20,5 +20,4 @@ const List<String> kAppHighlights = <String>[
 ];
 
 /// Exact attribution line required by the project owner.
-const String kAboutCredit =
-    'created by Cluster_Lab,with ,inayatkhan091@gmail.com';
+const String kAboutCredit = 'created by Cluster_Lab';

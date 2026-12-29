@@ -228,6 +228,9 @@ class CortexLoopEngine extends ChangeNotifier {
         return currentResponse;
       }
 
+      // A built-in offline reply is not model output; nothing to correct.
+      if (currentResponse.source == 'offline') break;
+
       // Attempt actual AI correction if below threshold and rounds remain
       if (rounds < maxRounds) {
         _setStep('evaluate', LoopStepStatus.running,

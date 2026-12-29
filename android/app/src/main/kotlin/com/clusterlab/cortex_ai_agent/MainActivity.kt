@@ -1,4 +1,4 @@
-package com.cortex.cortex_ai_agent
+package com.clusterlab.cortex_ai_agent
 
 import android.os.StatFs
 import io.flutter.embedding.android.FlutterActivity
@@ -7,7 +7,7 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterActivity() {
-    private val storageChannelName = "com.cortex.cortex_ai_agent/storage"
+    private val storageChannelName = "com.clusterlab.cortex_ai_agent/storage"
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)

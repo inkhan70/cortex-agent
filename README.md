@@ -12,7 +12,7 @@ bundled llama.cpp build — no network, no API key).
 
 | | |
 |---|---|
-| **Package** | `com.cortex.cortex_ai_agent` |
+| **Package** | `com.clusterlab.cortex_ai_agent` |
 | **Version** | 1.3.1 (build 6) |
 | **Min SDK** | 26 (Android 8.0) |
 | **Target SDK** | 34, compiled against 35 |

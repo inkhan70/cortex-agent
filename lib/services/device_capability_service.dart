@@ -88,7 +88,7 @@ class DeviceCapabilityService {
   DeviceCapabilityService({DeviceCapabilities? forced}) : _forced = forced;
 
   static const MethodChannel _storageChannel =
-      MethodChannel('com.cortex.cortex_ai_agent/storage');
+      MethodChannel('com.clusterlab.cortex_ai_agent/storage');
 
   final DeviceCapabilities? _forced;
 

@@ -17,6 +17,7 @@ dependencies:
   google_fonts: ^6.3.0
 
   # Networking & HTTP
+  archive: ^3.6.1
   http: ^1.6.0
 
   # Local Storage & Database

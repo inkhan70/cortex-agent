@@ -13,7 +13,7 @@ if (keystorePropertiesFile.exists()) {
 }
 
 android {
-    namespace = "com.cortex.cortex_ai_agent"
+    namespace = "com.clusterlab.cortex_ai_agent"
     // Pinned rather than inherited from Flutter: file_picker and
     // flutter_plugin_android_lifecycle both compile against SDK 35, and mixing
     // plugin AARs built for 35 into a 34 compile surfaces as an opaque Gradle
@@ -35,7 +35,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.cortex.cortex_ai_agent"
+        applicationId = "com.clusterlab.cortex_ai_agent"
         // llama.cpp requires API 24+; 26 is the floor for the storage and
         // process-memory APIs the offline model manager relies on.
         minSdk = 26

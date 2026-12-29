@@ -51,7 +51,7 @@ void main() {
 
   group('About section', () {
     test('credit constant is byte-for-byte the requested string', () {
-      expect(kAboutCredit, 'created by Cluster_Lab,with ,inayatkhan091@gmail.com');
+      expect(kAboutCredit, 'created by Cluster_Lab');
     });
 
     testWidgets('About screen shows the exact credit line', (tester) async {
@@ -60,7 +60,7 @@ void main() {
       await tester.pump();
 
       expect(
-        find.text('created by Cluster_Lab,with ,inayatkhan091@gmail.com'),
+        find.text('created by Cluster_Lab'),
         findsOneWidget,
       );
       expect(find.text('About'), findsOneWidget);
@@ -89,7 +89,7 @@ void main() {
 
       expect(find.byType(AboutScreen), findsOneWidget);
       expect(
-        find.text('created by Cluster_Lab,with ,inayatkhan091@gmail.com'),
+        find.text('created by Cluster_Lab'),
         findsOneWidget,
       );
     });
@@ -172,11 +172,7 @@ void main() {
       await tester.pumpAndSettle();
 
       for (final label in <String>[
-        'Photos',
-        'Camera',
-        'Avatar',
-        'Images',
-        'Music',
+        'Upload ZIP',
         'Canvas',
         'Deep research',
         'Guided learning',
@@ -194,6 +190,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.add_circle_outline));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Deep research'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('topicField')), 'state');
+      await tester.tap(find.text('Start'));
       await tester.pumpAndSettle();
 
       // Regression: the pipeline used to bail out on its own busy flag and
@@ -215,6 +214,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Canvas'));
       await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('topicField')), 'state');
+      await tester.tap(find.text('Start'));
+      await tester.pumpAndSettle();
 
       final user = controller.messages.firstWhere((m) => m.role == MessageRole.user);
       expect(user.content.toLowerCase(), contains('canvas'));
@@ -228,6 +230,9 @@ void main() {
       await tester.tap(find.byIcon(Icons.add_circle_outline));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Guided learning'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('topicField')), 'state');
+      await tester.tap(find.text('Start'));
       await tester.pumpAndSettle();
 
       final user = controller.messages.firstWhere((m) => m.role == MessageRole.user);

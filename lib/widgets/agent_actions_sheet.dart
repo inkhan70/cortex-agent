@@ -1,3 +1,4 @@
+import '../screens/zip_screen.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -65,44 +66,14 @@ class AgentActionsSheet extends StatelessWidget {
                 ),
               ],
 
-              // Top Quick Actions Bar (Photos, Camera, Avatar)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  _buildQuickAction(Icons.photo_outlined, 'Photos', () {
-                    Navigator.pop(context);
-                    controller.triggerVisionAnalysis(promptText: 'Analyze selected photo');
-                  }),
-                  _buildQuickAction(Icons.camera_alt_outlined, 'Camera', () {
-                    Navigator.pop(context);
-                    controller.triggerVisionAnalysis(promptText: 'Analyze camera snapshot');
-                  }),
-                  _buildQuickAction(Icons.face_outlined, 'Avatar', () {
-                    Navigator.pop(context);
-                    controller.submitPrompt('Start interactive voice avatar session');
-                  }),
-                ],
-              ),
-
-              const Divider(height: 32),
-
-              // Feature List Items
               _buildListItem(
-                icon: Icons.image_outlined,
-                title: 'Images',
-                subtitle: 'Create and edit',
+                icon: Icons.folder_zip_outlined,
+                title: 'Upload ZIP',
+                subtitle: 'Read, edit and save files in a ZIP',
                 onTap: () {
-                  Navigator.pop(context);
-                  controller.submitPrompt('Generate image concept options');
-                },
-              ),
-              _buildListItem(
-                icon: Icons.music_note_outlined,
-                title: 'Music',
-                subtitle: 'Make audio tracks',
-                onTap: () {
-                  Navigator.pop(context);
-                  controller.submitPrompt('Compose audio track arrangement');
+                  final nav = Navigator.of(context)..pop();
+                  nav.push(MaterialPageRoute<void>(
+                      builder: (_) => ZipScreen(controller: controller)));
                 },
               ),
               _buildListItem(
@@ -110,8 +81,7 @@ class AgentActionsSheet extends StatelessWidget {
                 title: 'Canvas',
                 subtitle: 'Code, write, or make slides',
                 onTap: () {
-                  Navigator.pop(context);
-                  controller.triggerCanvas('Multi-page Flutter Application');
+                  _withTopic(context, 'Canvas', controller.triggerCanvas);
                 },
               ),
               _buildListItem(
@@ -119,8 +89,7 @@ class AgentActionsSheet extends StatelessWidget {
                 title: 'Deep research',
                 subtitle: 'Get detailed reports',
                 onTap: () {
-                  Navigator.pop(context);
-                  controller.triggerDeepResearch('Autonomous Flutter AI Coding Architecture');
+                  _withTopic(context, 'Deep research', controller.triggerDeepResearch);
                 },
               ),
               _buildListItem(
@@ -128,8 +97,7 @@ class AgentActionsSheet extends StatelessWidget {
                 title: 'Guided learning',
                 subtitle: 'Get step-by-step help',
                 onTap: () {
-                  Navigator.pop(context);
-                  controller.triggerGuidedLearning('Building State Machines with Provider');
+                  _withTopic(context, 'Guided learning', controller.triggerGuidedLearning);
                 },
               ),
 
@@ -167,22 +135,31 @@ class AgentActionsSheet extends StatelessWidget {
     );
   }
 
-  Widget _buildQuickAction(IconData icon, String label, VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Column(
-        children: [
-          CircleAvatar(
-            radius: 28,
-            backgroundColor: Colors.grey.withValues(alpha: 0.12),
-            child: Icon(icon, color: AppTheme.accent, size: 24),
-          ),
-          const SizedBox(height: 6),
-          Text(label, style: const TextStyle(fontSize: 12)),
+  Future<void> _withTopic(BuildContext context, String title,
+      Future<void> Function(String) run) async {
+    final nav = Navigator.of(context)..pop();
+    var topic = '';
+    final ok = await showDialog<bool>(
+      context: nav.context,
+      builder: (dialog) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          key: const Key('topicField'),
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'What topic?'),
+          onChanged: (value) => topic = value,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Cancel')),
+          TextButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Start')),
         ],
       ),
     );
+    if (ok == true && topic.trim().isNotEmpty) await run(topic.trim());
   }
 
   Widget _buildListItem({
